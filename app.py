@@ -4,7 +4,7 @@ import os
 from openai import OpenAI
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from tool import calc_calories_engine # 注意：这里引入了新的通用引擎名字
+from tool import calc_calories_engine
 
 st.set_page_config(page_title="全能 AI 私教", page_icon="🏋️")
 st.title("🏋️ 全能 AI 私教 ")
@@ -20,10 +20,7 @@ if not api_key:
     st.info("请先在左侧输入 API Key！")
     st.stop()
 
-client = OpenAI(
-    api_key=api_key, 
-    base_url="https://open.bigmodel.cn/api/paas/v4/" 
-)
+client = OpenAI(api_key=api_key, base_url="https://open.bigmodel.cn/api/paas/v4/")
 
 # ================= 1. TF-IDF 本地向量检索 =================
 @st.cache_resource(show_spinner="正在构建本地向量索引...")
@@ -36,8 +33,7 @@ def init_rag_engine():
         vectorizer = TfidfVectorizer()
         tfidf_matrix = vectorizer.fit_transform(paragraphs)
         return vectorizer, tfidf_matrix, paragraphs
-    except Exception as e:
-        return None, None, []
+    except: return None, None, []
 
 def vector_search(query, top_k=2):
     vectorizer, tfidf_matrix, paragraphs = init_rag_engine()
@@ -50,19 +46,19 @@ def vector_search(query, top_k=2):
     return ""
 # =======================================================
 
-# 👇 终极武器：只定义参数，让大模型自己当专家算 METs
+# 👇 高级兜底 1：在 Schema 层面做物理约束
 tools = [
     {
         "type": "function", 
         "function": {
             "name": "calc_calories_engine", 
-            "description": "底层热量计算器。你（大模型）必须先根据用户的运动描述，利用你自带的专业运动医学知识，估算出合理的 METs（代谢当量）系数，然后调用此工具。", 
+            "description": "底层热量计算器。必须估算合理的 METs 系数。", 
             "parameters": {
                 "type": "object", 
                 "properties": {
                     "mets": {
                         "type": "number", 
-                        "description": "代谢当量。例如：慢跑约9.8，游泳约8.0，瑜伽约2.5。如果用户提到坡度，请在基础METs上每度增加0.15。"
+                        "description": "代谢当量。注意：如果用户提到的坡度大于 20 度，或数据明显违背物理常识，请不要调用工具。"
                     }, 
                     "duration_min": {"type": "number", "description": "运动时长（分钟）"}, 
                     "weight": {"type": "number", "description": "体重（kg）"}
@@ -93,53 +89,48 @@ if prompt := st.chat_input("今天练了什么？或者想问书上怎么说的�
         system_prompt = (
             f"你是一个专业的健身和营养教练。请优先根据以下参考资料回答问题：\n{context}\n\n"
             f"【最高指令】：\n"
-            f"1. 如果用户询问运动消耗，你必须调用 calc_calories_engine 工具，并自己填入正确的 METs 系数！\n"
-            f"2. 如果用户询问食物的热量，请直接使用你自带的常识估算。"
+            f"1. 如果用户询问运动消耗，你必须调用 calc_calories_engine 工具。\n"
+            f"2. 如果你发现用户提供的数据违背物理常识（如坡度99度），请在思考后直接拒绝，不要调用工具。"
         )
         current_messages = [{"role": "system", "content": system_prompt}] + st.session_state.messages
 
         try:
-            response = client.chat.completions.create(
-                model="glm-4-flash", 
-                messages=current_messages, 
-                tools=tools,
-                tool_choice="auto" 
-            )
-            response_msg = response.choices[0].message
-            
-            if response_msg.tool_calls:
-                current_messages.append(response_msg)
+            # 高级兜底 2：大模型自省重试循环
+            max_retries = 2
+            for attempt in range(max_retries):
+                response = client.chat.completions.create(
+                    model="glm-4-flash", messages=current_messages, tools=tools, tool_choice="auto"
+                )
+                response_msg = response.choices[0].message
                 
-                for tool_call in response_msg.tool_calls:
-                    try:
-                        args = json.loads(tool_call.function.arguments)
-                    except:
-                        args = {}
+                if response_msg.tool_calls:
+                    current_messages.append(response_msg)
+                    for tool_call in response_msg.tool_calls:
+                        try: args = json.loads(tool_call.function.arguments)
+                        except: args = {}
                         
-                    res = ""
-                    if tool_call.function.name == "calc_calories_engine":
-                        # 👇 直接拿大模型自己算好的 mets 去计算，无任何正则干预！
-                        res = calc_calories_engine(
-                            args.get("mets", 4.0), 
-                            args.get("duration_min", 30), 
-                            args.get("weight", 70)
-                        )
-                    
-                    st.success(f"📊 数据核对：{res}")
-                    
-                    current_messages.append({
-                        "role": "tool", 
-                        "tool_call_id": tool_call.id, 
-                        "content": f"{res}。请直接复述结果，不要修改数字！"
-                    })
-                
-                current_messages.append({"role": "system", "content": "请直接用自然语言回答，千万不要在回复中输出任何工具调用的格式或代码！"})
-                
-                final_res = client.chat.completions.create(model="glm-4-flash", messages=current_messages)
-                ans = final_res.choices[0].message.content
-            else:
-                ans = response_msg.content
-                
+                        mets = args.get("mets", 4.0)
+                        dur = args.get("duration_min", 30)
+                        wt = args.get("weight", 70)
+                        
+                        # 契约层：代码底线校验（防负数、防反人类时间）
+                        if mets <= 0 or mets > 25 or dur > 1440 or wt <= 0:
+                            current_messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": "Error: Invalid physical parameters."})
+                            current_messages.append({"role": "system", "content": "警告：你提取的参数极度不合理（如坡度超出常理），请重新审视用户输入，直接拒绝计算。"})
+                            break # 触发下一轮重试
+                        
+                        res = calc_calories_engine(mets, dur, wt)
+                        st.success(f"📊 数据核对：{res}")
+                        current_messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": f"{res}。请直接复述结果！"})
+                    else:
+                        # 没有触发 break（参数正常），生成最终回复
+                        final_res = client.chat.completions.create(model="glm-4-flash", messages=current_messages)
+                        ans = final_res.choices[0].message.content
+                        break # 结束重试循环
+                else:
+                    ans = response_msg.content
+                    break # 结束重试循环
+            
             st.session_state.messages.append({"role": "assistant", "content": ans})
             with st.chat_message("assistant"):
                 st.markdown(ans)
